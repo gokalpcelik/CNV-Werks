@@ -6,6 +6,7 @@
 #pragma once
 #include <torch/torch.h>
 
+#include <map>
 #include <memory>
 #include <random>
 
@@ -127,6 +128,7 @@ struct Model {
     }
 
     void refresh_q_c() {
+        uploaded.clear();  // the gradient uses the posteriors
         parallel_for(layout.s, [&](size_t s) {
             size_t size = states() * layout.t;
             for (size_t i = s * size; i < (s + 1) * size; ++i) q_c[i] = log_q_c[i] > -700 ? vmath::exp(log_q_c[i]) : 0;
@@ -221,8 +223,12 @@ struct Model {
     }
 
     Part sample_priors(const double* theta) const {
-        const Layout& l = layout;
         SampleVars v = sample_vars(theta);
+        return differentiate(prior_logp(v), v, {});
+    }
+
+    torch::Tensor prior_logp(const SampleVars& v) const {
+        const Layout& l = layout;
         double tau = config.depth_correction_tau, rate = 1 / config.psi_s_scale, sd = config.gc_curve_sd;
         std::vector<double> centre;
         for (double d : global_depth) centre.push_back(std::log(d) - 0.5 / tau);
@@ -234,30 +240,32 @@ struct Model {
             total = total + double(l.t) * (0.5 * precision(v.ard).log() - HALF_LN_2PI).sum();
         }
         if (l.g > 0) total = total + (-0.5 * (v.z_gc / sd).square() - std::log(sd) - HALF_LN_2PI).sum();
-        return differentiate(total, v, {});
+        return total;
     }
 
-    Part block(const double* theta, size_t start, size_t len) const {
+    // The data of one group of intervals that need the same treatment, on the device.
+    struct Cells {
+        bool exact;
+        torch::Tensor pick, counts, ln_factorial, c_map, weights, entropy;
+    };
+    struct BlockData {
+        std::vector<Cells> cells;
+        torch::Tensor gc_one_hot;
+    };
+
+    // On the GPU the data of each block is uploaded once and kept until the posteriors or the mode change.
+    mutable std::map<size_t, BlockData> uploaded;
+    mutable Expectation uploaded_mode = Expectation::Hybrid;
+
+    BlockData block_data(size_t start, size_t len) const {
         const Layout& l = layout;
         int64_t s_n = l.s, c_n = states(), width = len;
-        SampleVars v = sample_vars(theta);
-        auto psi_log = leaf(theta + l.psi_t() + start, 1, width);
-        auto bias_t = leaf(theta + l.bias_t() + start, 1, width);
-        auto w = leaf(theta + l.w_tu() + start * l.d, width, l.d);
-
-        auto psi_t = psi_log.exp();
-        auto log_bias = bias_t.expand({s_n, width});
-        if (l.d > 0) log_bias = log_bias + v.z.matmul(w.t());
+        BlockData data;
         if (l.g > 0) {
             std::vector<double> one_hot(l.g * len, 0);
             for (size_t i = 0; i < len; ++i) one_hot[gc_bin[start + i] * len + i] = 1;
-            log_bias = log_bias + v.z_gc.matmul(tensor(one_hot, l.g, width));
+            data.gc_one_hot = tensor(one_hot, l.g, width);
         }
-        auto bias = log_bias.exp();
-        auto alpha = (psi_t + v.psi.exp()).exp().sub(1).reciprocal().clamp_min(EPS);
-        auto depth = v.depth.exp();
-        auto scale = depth * (1 - config.mapping_error_rate);
-        auto error = depth * config.mapping_error_rate * tensor(average_ploidy, s_n, 1);
 
         // Intervals that use a single copy number, and those that need all of them.
         std::vector<int64_t> single, all;
@@ -267,12 +275,10 @@ struct Model {
             (exact ? all : single).push_back(i);
         }
 
-        auto total = torch::zeros({}, torch::kFloat64).to(device());
         for (int exact = 0; exact < 2; ++exact) {
             std::vector<int64_t>& index = exact ? all : single;
             int64_t m = index.size();
             if (m == 0) continue;
-            auto pick = torch::from_blob(index.data(), {m}, torch::kInt64).to(device(), false, true);
             auto gather = [&](const std::vector<double>& values) {
                 std::vector<double> out;
                 out.reserve(s_n * m);
@@ -280,35 +286,68 @@ struct Model {
                     for (int64_t i : index) out.push_back(values[s * l.t + start + i]);
                 return tensor(out, s_n, m);
             };
-            auto counts = gather(n);
-            auto a = alpha.index_select(1, pick);
-            auto mean = bias.index_select(1, pick) * scale;
-            auto n_alpha = counts + a;
-            auto constant = torch::lgamma(n_alpha) - gather(ln_factorial) - torch::lgamma(a) + a * a.log();
-            // Negative binomial log probability for the copy numbers `copies`.
-            auto log_prob = [&](const torch::Tensor& copies) {
-                auto mu = mean * copies + error;
-                return constant + counts * mu.log() - n_alpha * (mu + a).log();
+            auto posterior = [&](const std::vector<double>& values) {
+                std::vector<double> out;
+                out.reserve(c_n * s_n * m);
+                for (int64_t k = 0; k < c_n; ++k)
+                    for (int64_t s = 0; s < s_n; ++s)
+                        for (int64_t i : index) out.push_back(values[(s * c_n + k) * l.t + start + i]);
+                return torch::from_blob(out.data(), {c_n, s_n, m}, torch::kFloat64).to(device(), false, true);
             };
-            torch::Tensor logp;
+            Cells cells;
+            cells.exact = exact;
+            cells.pick = torch::from_blob(index.data(), {m}, torch::kInt64).to(device(), false, true);
+            cells.counts = gather(n);
+            cells.ln_factorial = gather(ln_factorial);
             if (!exact) {
-                logp = log_prob(gather(c_map));
+                cells.c_map = gather(c_map);
+            } else if (mode == Expectation::Marginalize) {
+                cells.weights = posterior(log_q_c);
+            } else {
+                cells.weights = posterior(q_c);
+                cells.entropy = gather(q_entropy);
+            }
+            data.cells.push_back(std::move(cells));
+        }
+        return data;
+    }
+
+    // Log joint of the intervals [start, start + len), from the variables as tensors on the device.
+    torch::Tensor block_logp(const SampleVars& v, const torch::Tensor& psi_log, const torch::Tensor& bias_t,
+                             const torch::Tensor& w, const BlockData& data) const {
+        const Layout& l = layout;
+        int64_t s_n = l.s, c_n = states(), width = psi_log.size(1);
+
+        auto psi_t = psi_log.exp();
+        auto log_bias = bias_t.expand({s_n, width});
+        if (l.d > 0) log_bias = log_bias + v.z.matmul(w.t());
+        if (l.g > 0) log_bias = log_bias + v.z_gc.matmul(data.gc_one_hot);
+        auto bias = log_bias.exp();
+        auto alpha = (psi_t + v.psi.exp()).exp().sub(1).reciprocal().clamp_min(EPS);
+        auto depth = v.depth.exp();
+        auto scale = depth * (1 - config.mapping_error_rate);
+        auto error = depth * config.mapping_error_rate * tensor(average_ploidy, s_n, 1);
+
+        auto total = torch::zeros({}, torch::kFloat64).to(device());
+        for (const Cells& cells : data.cells) {
+            const torch::Tensor& counts = cells.counts;
+            auto a = alpha.index_select(1, cells.pick);
+            auto mean = bias.index_select(1, cells.pick) * scale;
+            auto n_alpha = counts + a;
+            auto constant = torch::lgamma(n_alpha) - cells.ln_factorial - torch::lgamma(a) + a * a.log();
+            // Negative binomial log probability given the expected count mu.
+            auto log_prob = [&](const torch::Tensor& mu) { return constant + counts * mu.log() - n_alpha * (mu + a).log(); };
+            torch::Tensor logp;
+            if (!cells.exact) {
+                logp = log_prob(mean * cells.c_map + error);
             } else {
                 std::vector<torch::Tensor> table;
-                for (int64_t k = 0; k < c_n; ++k) table.push_back(log_prob(torch::full({s_n, m}, double(k), torch::kFloat64).to(device())));
-                auto posterior = [&](const std::vector<double>& values) {
-                    std::vector<double> out;
-                    out.reserve(c_n * s_n * m);
-                    for (int64_t k = 0; k < c_n; ++k)
-                        for (int64_t s = 0; s < s_n; ++s)
-                            for (int64_t i : index) out.push_back(values[(s * c_n + k) * l.t + start + i]);
-                    return torch::from_blob(out.data(), {c_n, s_n, m}, torch::kFloat64).to(device(), false, true);
-                };
+                for (int64_t k = 0; k < c_n; ++k) table.push_back(log_prob(mean * double(k) + error));
                 auto stacked = torch::stack(table, 0);
                 if (mode == Expectation::Marginalize)
-                    logp = torch::logsumexp(stacked + posterior(log_q_c), 0);
+                    logp = torch::logsumexp(stacked + cells.weights, 0);
                 else
-                    logp = (stacked * posterior(q_c)).sum(0) + gather(q_entropy);
+                    logp = (stacked * cells.weights).sum(0) + cells.entropy;
             }
             total = total + logp.sum();
         }
@@ -318,18 +357,85 @@ struct Model {
         total = total + (-rate * psi_t + psi_log + std::log(rate)).sum();
         total = total + (-0.5 * (bias_t / sd).square() - std::log(sd) - HALF_LN_2PI).sum();
         if (l.d > 0) total = total - 0.5 * (w.square() * precision(v.ard)).sum();
-        return differentiate(total, v, {psi_log, bias_t, w});
+        return total;
+    }
+
+    // The CPU path: a block with its own leaves, so that blocks can run side by side.
+    Part block(const double* theta, size_t start, size_t len) const {
+        const Layout& l = layout;
+        int64_t width = len;
+        SampleVars v = sample_vars(theta);
+        auto psi_log = leaf(theta + l.psi_t() + start, 1, width);
+        auto bias_t = leaf(theta + l.bias_t() + start, 1, width);
+        auto w = leaf(theta + l.w_tu() + start * l.d, width, l.d);
+        return differentiate(block_logp(v, psi_log, bias_t, w, block_data(start, len)), v, {psi_log, bias_t, w});
+    }
+
+    size_t block_size() const {
+        const char* env = std::getenv("GCNV_BLOCK");
+        size_t size = env ? std::strtoul(env, nullptr, 10) : 0;
+        return size == 0 ? layout.t : size;
+    }
+
+    bool on_gpu() const { return device().is_cuda(); }
+
+    // logp and its gradient for a parameter vector that is already on the GPU; both stay there.
+    std::pair<torch::Tensor, torch::Tensor> logp_grad_device(const torch::Tensor& theta) const {
+        const Layout& l = layout;
+        if (uploaded_mode != mode) uploaded.clear();
+        uploaded_mode = mode;
+        auto grad = torch::zeros_like(theta);
+        auto total = torch::zeros({}, theta.options());
+
+        // A leaf that shares the memory of one variable in theta, and the addition of its gradient to grad.
+        std::vector<std::pair<torch::Tensor, int64_t>> leaves;
+        auto part = [&](size_t offset, int64_t rows, int64_t cols) {
+            auto t = theta.narrow(0, offset, rows * cols).reshape({rows, cols}).detach().set_requires_grad(true);
+            leaves.emplace_back(t, int64_t(offset));
+            return t;
+        };
+        auto sample_parts = [&] {
+            return SampleVars{part(l.depth_s(), l.s, 1), part(l.psi_s(), l.s, 1), part(l.z_su(), l.s, l.d),
+                              part(l.z_sg(), l.s, l.g), part(l.ard_u(), 1, l.d)};
+        };
+        auto accumulate = [&](const torch::Tensor& logp) {
+            logp.backward();
+            total += logp.detach();
+            for (auto& [t, offset] : leaves)
+                if (t.grad().defined()) grad.narrow(0, offset, t.numel()).add_(t.grad().reshape({-1}));
+            leaves.clear();
+        };
+
+        size_t size = block_size();
+        for (size_t start = 0; start < l.t; start += size) {
+            size_t len = std::min(size, l.t - start);
+            auto found = uploaded.find(start);
+            if (found == uploaded.end()) found = uploaded.emplace(start, block_data(start, len)).first;
+            SampleVars v = sample_parts();
+            auto psi_log = part(l.psi_t() + start, 1, len);
+            auto bias_t = part(l.bias_t() + start, 1, len);
+            auto w = part(l.w_tu() + start * l.d, len, l.d);
+            accumulate(block_logp(v, psi_log, bias_t, w, found->second));
+        }
+        SampleVars v = sample_parts();
+        accumulate(prior_logp(v));
+        return {total, grad};
     }
 
     double logp_grad(const std::vector<double>& theta, std::vector<double>& grad) const {
         const Layout& l = layout;
-        const char* env = std::getenv("GCNV_BLOCK");
-        size_t size = env ? std::strtoul(env, nullptr, 10) : 0;
-        if (size == 0) size = l.t;
+        if (on_gpu()) {
+            auto x = torch::from_blob(const_cast<double*>(theta.data()), {int64_t(theta.size())}, torch::kFloat64).to(device());
+            auto [logp, g] = logp_grad_device(x);
+            auto host = g.cpu();
+            std::copy_n(host.data_ptr<double>(), grad.size(), grad.begin());
+            return logp.item<double>();
+        }
+        size_t size = block_size();
         std::vector<Part> parts((l.t + size - 1) / size);
         auto run = [&](size_t b) { parts[b] = block(theta.data(), b * size, std::min(size, l.t - b * size)); };
-        if (parts.size() == 1 || device().is_cuda()) {
-            for (size_t b = 0; b < parts.size(); ++b) run(b);
+        if (parts.size() == 1) {
+            run(0);
         } else {
             torch::set_num_threads(1);
             parallel_for(parts.size(), run);

@@ -1,5 +1,7 @@
 // The ADVI optimiser and the hybrid inference loop, shared by ploidy and the caller.
 #pragma once
+#include <torch/torch.h>
+
 #include <chrono>
 #include <deque>
 #include <cstdlib>
@@ -68,9 +70,80 @@ struct Advi {
         gatk_rng = std::make_unique<numpy::Pcg64>(numpy::function_seed(seed, 1), 0);
     }
 
+    // On the GPU the parameters and Adamax moments stay there between steps; pull() brings them back to the vectors.
+    bool on_device = false;
+    torch::Tensor d_mu, d_rho, d_mu_m, d_mu_u, d_rho_m, d_rho_u, d_active;
+
+    void push(torch::Device device) {
+        auto up = [&](std::vector<double>& v) {
+            return torch::from_blob(v.data(), {int64_t(v.size())}, torch::kFloat64).to(device, false, true);
+        };
+        d_mu = up(approx.mu), d_rho = up(approx.rho);
+        d_mu_m = up(mu_m), d_mu_u = up(mu_u), d_rho_m = up(rho_m), d_rho_u = up(rho_u);
+        d_active = torch::Tensor();
+        if (!active.empty())
+            d_active = torch::from_blob(active.data(), {int64_t(active.size())}, torch::kInt8).to(device).ne(0);
+        on_device = true;
+    }
+
+    void pull() {
+        if (!on_device) return;
+        auto down = [](const torch::Tensor& t, std::vector<double>& v) {
+            auto host = t.cpu();
+            std::copy_n(host.data_ptr<double>(), v.size(), v.begin());
+        };
+        down(d_mu, approx.mu), down(d_rho, approx.rho);
+        down(d_mu_m, mu_m), down(d_mu_u, mu_u), down(d_rho_m, rho_m), down(d_rho_u, rho_u);
+        on_device = false;
+    }
+
+    // The same step as below, with everything but the noise on the GPU.
+    template <class M>
+    double step_device(M& model) {
+        torch::NoGradGuard no_grad;
+        if (!on_device) push(torch::Device(torch::kCUDA));
+        if (gatk_rng)
+            for (size_t i : gatk_order) eps[i] = gatk_rng->standard_normal();
+        else
+            parallel_for(rngs.size(), [&](size_t b) {
+                std::normal_distribution<double> normal;
+                for (size_t i = b * NOISE_BLOCK; i < std::min(eps.size(), (b + 1) * NOISE_BLOCK); ++i) eps[i] = normal(rngs[b]);
+            });
+        auto noise = torch::from_blob(eps.data(), {int64_t(eps.size())}, torch::kFloat64).to(d_mu.device());
+        auto sigma = torch::softplus(d_rho);
+        auto logq = (-0.5 * noise.square() - HALF_LN_2PI - sigma.log()).sum();
+        torch::Tensor logp, grad_logp;
+        {
+            torch::AutoGradMode with_grad(true);
+            std::tie(logp, grad_logp) = model.logp_grad_device(d_mu + sigma * noise);
+        }
+        double t = temperature;
+        correction *= beta1;
+        double a = learning_rate / (1 - correction);
+        auto slope = torch::sigmoid(d_rho);
+        auto update = [&](torch::Tensor& parameter, torch::Tensor& m, torch::Tensor& u, const torch::Tensor& g) {
+            auto new_m = beta1 * m + (1 - beta1) * g;
+            auto new_u = torch::maximum(beta2 * u, g.abs());
+            auto next = parameter - a * new_m / (new_u + 1e-8);
+            if (d_active.defined()) {
+                new_m = torch::where(d_active, new_m, m);
+                new_u = torch::where(d_active, new_u, u);
+                next = torch::where(d_active, next, parameter);
+            }
+            m = new_m, u = new_u, parameter = next;
+        };
+        auto gr = -t * slope / sigma - grad_logp * noise * slope;
+        update(d_mu, d_mu_m, d_mu_u, -grad_logp);
+        update(d_rho, d_rho_m, d_rho_u, gr);
+        temperature = std::max(t - temperature_drop, 1.0);
+        return t * logq.template item<double>() - logp.template item<double>();
+    }
+
     // One optimizer step; returns the noisy loss T * log q - log p.
     template <class M>
     double step(M& model) {
+        if constexpr (requires { model.on_gpu(); })
+            if (model.on_gpu()) return step_device(model);
         size_t dim = approx.mu.size();
         std::vector<double> logq(rngs.size(), 0);
         if (gatk_rng)
@@ -198,6 +271,7 @@ bool run(M& model, Advi& advi, const Params& p, double norm, std::vector<double>
                 }
             }
         }
+        advi.pull();  // the sampler, the caller and the writers read the parameters from the vectors
         double advi_seconds = seconds_since(started);
         bool sampled = !p.discrete, called = !p.discrete;
         size_t rounds = 0;
