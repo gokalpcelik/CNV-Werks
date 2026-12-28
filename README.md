@@ -1,12 +1,14 @@
 # gcnv-torch
 
-GATK 4.7.0.0 germline CNV calling in C++, with gradients from libtorch, on the CPU or an NVIDIA GPU. One binary provides:
+GATK 4.7.0.0 germline CNV calling in C++, with gradients from libtorch, on the CPU or an NVIDIA GPU.
+
+One binary provides four tools:
 
 | Tool | Modes | Runs on |
 |---|---|---|
 | `FilterIntervals` | | CPU |
 | `DetermineGermlineContigPloidy` | cohort | CPU |
-| `GermlineCNVCaller` | cohort and case | CPU, or gradient steps on a GPU |
+| `GermlineCNVCaller` | cohort and case | CPU, or training steps on a GPU |
 | `PostprocessGermlineCNVCalls` | | CPU |
 
 Arguments, argument files and output layouts follow GATK. No Java, Python or conda is needed to run it. By default it
@@ -14,50 +16,53 @@ draws the same random numbers as GATK (seed 1984, NumPy's PCG64 and ziggurat).
 
 ## Requirements
 
-- Linux x86-64 with AVX2 (`x86-64-v3`); developed on Fedora, built and used on Ubuntu
+- Linux x86-64 with AVX2 (`x86-64-v3`)
 - g++ with C++20, cmake, make, curl, unzip, bzip2 and the zlib headers:
 
-      sudo apt install g++ make cmake curl unzip bzip2 zlib1g-dev      # Ubuntu
+      sudo apt install g++ make cmake curl unzip bzip2 zlib1g-dev      # Debian, Ubuntu
       sudo dnf install gcc-c++ make cmake curl unzip bzip2 zlib-devel  # Fedora
 
-- For the GPU build: an NVIDIA driver for CUDA 13 (580 or newer). No CUDA toolkit or CUDA compiler is needed.
+- GPU build only: an NVIDIA driver for CUDA 13 (580 or newer). No CUDA toolkit or CUDA compiler is needed.
+
+## Install
+
+    git clone git@github.com:gokalpcelik/CNV-Werks.git
+    cd CNV-Werks
 
 `setup_deps.sh` downloads libtorch 2.16.0, HDF5 2.3.1, htslib 1.25 and NumPy 1.26.2 (only its table of constants) into
 `third_party/`, checks their SHA-256 sums and builds HDF5 and htslib statically.
 
-## Install: CPU
+### CPU
 
-    git clone git@github.com:gokalpcelik/CNV-Werks.git
-    cd CNV-Werks
     ./setup_deps.sh
-    ./build.sh
+    ./build.sh                # builds ./gcnv-torch
     ./gcnv-torch --help
 
-## Install: GPU
+### GPU
 
-    git clone git@github.com:gokalpcelik/CNV-Werks.git
-    cd CNV-Werks
     ./setup_deps.sh cuda      # about 2 GB of downloads
     ./build.sh cuda           # builds third_party/cuda/gcnv-torch-cuda
 
-Check the gradients on the GPU machine; all four lines must end in `ok`:
+Check the gradients on the machine with the GPU; all four lines must end in `ok`:
 
     B=third_party/cuda/gcnv-torch-cuda
     $B CheckPloidy && GCNV_DEVICE=cuda $B Check tests/data/denoising_reference.json
 
-On a Slurm cluster run the check through `srun --gres=gpu:1`. Build on a machine with the same or an older Linux release
-than the machines that run it.
+On a Slurm cluster, run the check through `srun --gres=gpu:1`.
 
-To copy a built GPU version to another server, `./package_gpu.sh` collects the binary and the libraries it needs into
-`gcnv-gpu/`. There, `./check.sh` runs the checks and `./run.sh TOOL ARGS...` runs a tool on the GPU.
+### Moving a build to another machine
 
-Both builds find libtorch relative to the binary, so move the whole folder rather than the binary alone.
+- Build on the same or an older Linux release than the machines that run it.
+- The binary finds libtorch relative to its own location, so move the whole folder rather than the binary alone.
+- For a GPU build, `./package_gpu.sh` collects the binary and the libraries it needs into `gcnv-gpu/`. There,
+  `./check.sh` runs the checks and `./run.sh TOOL ARGS...` runs a tool on the GPU.
 
 ## Run
 
-`gcnv-torch TOOL --help` lists every option. The CPU binary is `./gcnv-torch`; for the GPU use
-`third_party/cuda/gcnv-torch-cuda` with `--device cuda` (or `GCNV_DEVICE=cuda`). A cohort run, with `-I` given once per
-sample:
+`TOOL --help` lists every option. The CPU binary is `./gcnv-torch`. For the GPU, use
+`third_party/cuda/gcnv-torch-cuda` with `--device cuda` (or `GCNV_DEVICE=cuda`).
+
+A cohort run, with `-I` given once per sample:
 
     G=./gcnv-torch
     INPUTS=(); for f in *.hdf5; do INPUTS+=(-I "$f"); done
@@ -77,27 +82,27 @@ sample:
         --output-genotyped-intervals sample0_interval.vcf.gz --output-genotyped-segments sample0_segments.vcf.gz \
         --output-denoised-copy-ratios sample0_ratios.tsv
 
+### Settings
+
 | Setting | Meaning | Default |
 |---|---|---|
 | `--threads` | CPU threads | 8 |
 | `--device`, `GCNV_DEVICE` | `cpu` or `cuda` | `cpu` |
-| `--block-size`, `GCNV_BLOCK` | Intervals per gradient block; smaller uses less memory, 0 is all at once | 0 (2048 in `gcnv-gpu/run.sh`) |
+| `--block-size`, `GCNV_BLOCK` | Intervals per gradient block; smaller uses less working memory, 0 is all at once | 0 (2048 in `gcnv-gpu/run.sh`) |
 | `GCNV_RNG` | `numpy` (as GATK) or `native` | `numpy` |
 
-On a 16 GB RTX 4060 Ti a block size of 2048 was faster than 0 (warm-up 458 against about 770 ms per iteration).
+When training on a GPU, the data, parameters and optimizer state stay in GPU memory, whatever the block size.
 
 ## Agreement with GATK
 
-48 samples, 204,366 intervals, 9.8 million interval calls, seed 1984:
+One cohort of 48 samples and 204,366 intervals (9.8 million interval calls), seed 1984:
 
 | Compared | Interval calls differing |
 |---|---|
 | GATK on one machine against GATK on another | 88 |
-| GPU (block 2048) against server GATK | 102 |
-| GPU (block 2048) against local GATK | 44 |
-| GPU (block 0) against GPU (block 2048) | 8 |
+| This port on a GPU (block size 0) against GATK | 30 |
 
-GermlineCNVCaller took 80 to 108 minutes on the RTX 4060 Ti; GATK took 404 and 470 minutes on two CPU machines.
+Results on other data may differ.
 
 ## Differences from GATK
 
