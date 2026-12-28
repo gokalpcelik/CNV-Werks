@@ -1,0 +1,18 @@
+# downloaded and built dependencies
+/third_party/
+# binaries and the packaged GPU folder (package_gpu.sh)
+/gcnv-torch
+/gcnv-torch-cuda
+/gcnv-gpu/
+# data: counts, models, calls
+*.hdf5
+*.h5
+*.vcf
+*.vcf.gz
+*.tbi
+*.bam
+*.cram
+*.zip
+*.whl
+*.tar.*
+*.log
