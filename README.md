@@ -7,7 +7,7 @@ One binary provides four tools:
 | Tool | Modes | Runs on |
 |---|---|---|
 | `FilterIntervals` | | CPU |
-| `DetermineGermlineContigPloidy` | cohort | CPU |
+| `DetermineGermlineContigPloidy` | cohort and case | CPU |
 | `GermlineCNVCaller` | cohort and case | CPU, or training steps on a GPU |
 | `PostprocessGermlineCNVCalls` | | CPU |
 
@@ -81,6 +81,26 @@ A cohort run, with `-I` given once per sample:
         --contig-ploidy-calls DCP/CP_CNV-calls --allosomal-contig chrX --allosomal-contig chrY --sample-index 0 \
         --output-genotyped-intervals sample0_interval.vcf.gz --output-genotyped-segments sample0_segments.vcf.gz \
         --output-denoised-copy-ratios sample0_ratios.tsv
+
+### Case mode
+
+Case mode applies the models of an earlier cohort run to new samples; one sample is enough. The intervals and priors
+come from the models, so `-L`, `--contig-ploidy-priors` and `--annotated-intervals` are not given.
+
+    G=./gcnv-torch
+
+    $G DetermineGermlineContigPloidy --model DCP/CP_CNV-model \
+        --output DCP_case --output-prefix CP_CASE -I new_sample.hdf5
+
+    $G GermlineCNVCaller --run-mode CASE --model GCNV/CNV-model --contig-ploidy-calls DCP_case/CP_CASE-calls \
+        --output GCNV_case --output-prefix CASE -I new_sample.hdf5
+
+    $G PostprocessGermlineCNVCalls --calls-shard-path GCNV_case/CASE-calls --model-shard-path GCNV/CNV-model \
+        --contig-ploidy-calls DCP_case/CP_CASE-calls --allosomal-contig chrX --allosomal-contig chrY --sample-index 0 \
+        --output-genotyped-intervals new_sample_interval.vcf.gz --output-genotyped-segments new_sample_segments.vcf.gz \
+        --output-denoised-copy-ratios new_sample_ratios.tsv
+
+Case mode has not yet been compared with GATK.
 
 ### Settings
 
